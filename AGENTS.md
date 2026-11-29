@@ -39,7 +39,7 @@ The user is Korean, and product-facing copy may be Korean. Keep this file in Eng
 - `state/data/plans/YYYY-MM-DD.json`: Immutable dated plan snapshots created by Codex.
 - `state/data/workouts/`: Workout session records synchronized from the PWA.
 - `docs/`: Product and implementation plans.
-- `DESIGN.md`: Apple-inspired, workout-specific interface rules.
+- `DESIGN.md`: Console-style interface rules: rectilinear panels, monospaced numerals, one signal color.
 
 ## Commands
 

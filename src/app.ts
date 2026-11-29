@@ -49,6 +49,11 @@ type InBodyKey = Extract<
 >;
 type SetField = "weightKg" | "weightLb" | "reps" | "rpe";
 type CardioField = "durationMinutes" | "distanceKm" | "averageHeartRate" | "rpe";
+type StepField = "weight" | "reps";
+
+/** RPE choices offered as buttons. RPE is never pre-selected for a set. */
+const RPE_OPTIONS = [6, 7, 7.5, 8, 8.5, 9, 10];
+const CARDIO_RPE_OPTIONS = [2, 3, 4, 5, 6, 7, 8];
 
 const QA_MODE = new URLSearchParams(window.location.search).get("qa") === "1";
 const STORAGE_KEY = QA_MODE ? "workout-os-state-v2-qa" : "workout-os-state-v2";
@@ -90,10 +95,17 @@ interface AppState {
   inBodyRange: InBodyRange;
   preReadiness: Readiness;
   finishSheetOpen: boolean;
+  /** Item and set open in the focus panel; null follows the first incomplete one. */
+  focus: {
+    itemId: string | null;
+    setId: string | null;
+  };
   timer: {
     running: boolean;
     endsAt: number | null;
     remaining: number;
+    /** Full length of the current rest, for the progress line. */
+    duration: number;
     exerciseName: string;
   };
   sync: {
@@ -103,6 +115,14 @@ interface AppState {
   };
   toast: string;
 }
+
+const EMPTY_TIMER: AppState["timer"] = {
+  running: false,
+  endsAt: null,
+  remaining: 0,
+  duration: 0,
+  exerciseName: ""
+};
 
 let state: AppState = {
   activeTab: "today",
@@ -114,12 +134,8 @@ let state: AppState = {
   inBodyRange: "1y",
   preReadiness: "normal",
   finishSheetOpen: false,
-  timer: {
-    running: false,
-    endsAt: null,
-    remaining: 0,
-    exerciseName: ""
-  },
+  focus: { itemId: null, setId: null },
+  timer: { ...EMPTY_TIMER },
   sync: {
     status: "loading",
     serverAvailable: false,
@@ -132,6 +148,9 @@ let syncTimeout: ReturnType<typeof setTimeout> | null = null;
 let timerInterval: ReturnType<typeof setInterval> | null = null;
 let toastTimeout: ReturnType<typeof setTimeout> | null = null;
 
+/** Keys of clamped notes and substitution panels the user has opened. */
+const expandedNotes = new Set<string>();
+
 function loadLocalState() {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw) {
@@ -142,6 +161,8 @@ function loadLocalState() {
         ...saved,
         profile: { ...fallbackProfile, ...(saved.profile || {}) },
         gym: { ...fallbackGym, ...(saved.gym || {}) },
+        focus: { itemId: null, setId: null, ...(saved.focus || {}) },
+        timer: { ...EMPTY_TIMER, ...(saved.timer || {}) },
         sync: state.sync,
         finishSheetOpen: false,
         toast: ""
@@ -199,6 +220,7 @@ function saveLocalState() {
     inBody: state.inBody,
     inBodyRange: state.inBodyRange,
     preReadiness: state.preReadiness,
+    focus: state.focus,
     timer: state.timer
   }));
 }
@@ -363,6 +385,7 @@ function startWorkout() {
   const previous = previousSessionForPlan(state.sessions, state.plan);
   const session = createSessionFromPlan(state.plan, previous);
   session.readiness = state.preReadiness;
+  state.focus = { itemId: null, setId: null };
   state.sessions.unshift(session);
   saveLocalState();
   scheduleSessionSync(session);
@@ -381,76 +404,178 @@ function updateReadiness(value: Readiness): void {
   render();
 }
 
-function updateSet(exerciseId: string, setId: string, field: SetField, value: string): void {
+function findSet(exerciseId: string, setId: string): {
+  session: WorkoutSession;
+  exercise: SessionExercise;
+  set: WorkoutSet;
+} | null {
   const session = activeSession();
   const exercise = session?.exercises?.find((item) => item.id === exerciseId);
   const set = exercise?.sets?.find((item) => item.id === setId);
-  if (!session || !set) return;
+  return session && exercise && set ? { session, exercise, set } : null;
+}
 
-  set[field] = value;
+/** Briefly outlines the control that still needs a value. */
+function flagAttention(selector: string): void {
+  const element = document.querySelector<HTMLElement>(selector);
+  if (!element) return;
+  element.classList.add("attention");
+  element.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  setTimeout(() => element.classList.remove("attention"), 1400);
+}
+
+function weightStep(unit: WeightUnit): number {
+  return unit === "lb" ? 5 : 2.5;
+}
+
+function weightField(exercise: PlanExercise | SessionExercise): "weightKg" | "weightLb" {
+  return exerciseWeightUnit(exercise) === "lb" ? "weightLb" : "weightKg";
+}
+
+/** Load to start from when the field is empty: last time's, else this session's. */
+function suggestedWeight(exercise: SessionExercise, set: WorkoutSet): number | null {
+  const pounds = exerciseWeightUnit(exercise) === "lb";
+  const previous = numberOrNull(pounds ? set.previousWeightLb : set.previousWeightKg);
+  if (previous !== null) return previous;
+  const lastDone = [...exercise.sets].reverse().find((item) => item.completed);
+  return lastDone ? numberOrNull(pounds ? lastDone.weightLb : lastDone.weightKg) : null;
+}
+
+function updateSet(exerciseId: string, setId: string, field: SetField, value: string): void {
+  const found = findSet(exerciseId, setId);
+  if (!found) return;
+
+  found.set[field] = value;
+  touchSession(found.session);
+}
+
+function stepSet(exerciseId: string, setId: string, field: StepField, direction: number): void {
+  const found = findSet(exerciseId, setId);
+  if (!found) return;
+  const { session, exercise, set } = found;
+
+  if (field === "reps") {
+    const current = numberOrNull(set.reps);
+    const next = current === null
+      ? exercise.repRange[direction > 0 ? 1 : 0]
+      : Math.max(0, current + direction);
+    set.reps = String(next);
+  } else {
+    const key = weightField(exercise);
+    const current = numberOrNull(set[key]);
+    const suggested = suggestedWeight(exercise, set);
+    const next = current === null && suggested !== null
+      ? suggested
+      : Math.max(0, (current ?? 0) + direction * weightStep(exerciseWeightUnit(exercise)));
+    set[key] = trimNumber(next);
+  }
+
   touchSession(session);
+  render();
+}
+
+function setRpe(exerciseId: string, setId: string, value: string): void {
+  const found = findSet(exerciseId, setId);
+  if (!found) return;
+
+  found.set.rpe = value;
+  touchSession(found.session);
+  render();
 }
 
 function toggleSet(exerciseId: string, setId: string): void {
-  const session = activeSession();
-  const exercise = session?.exercises?.find((item) => item.id === exerciseId);
-  const set = exercise?.sets?.find((item) => item.id === setId);
-  if (!session || !exercise || !set) return;
+  const found = findSet(exerciseId, setId);
+  if (!found) return;
+  const { session, exercise, set } = found;
 
   if (!set.completed && numberOrNull(set.reps) === null) {
-    document.querySelector<HTMLInputElement>(
-      `[data-exercise="${exerciseId}"][data-set="${setId}"][data-field="reps"]`
-    )?.focus();
+    flagAttention("[data-stepper='reps']");
     showToast("반복수를 먼저 입력하세요.");
     return;
   }
 
   if (!set.completed && numberOrNull(set.rpe) === null) {
-    document.querySelector<HTMLInputElement>(
-      `[data-exercise="${exerciseId}"][data-set="${setId}"][data-field="rpe"]`
-    )?.focus();
+    flagAttention("[data-stepper='rpe']");
     showToast("세트가 끝났을 때의 실제 RPE를 입력하세요.");
     return;
   }
 
   set.completed = !set.completed;
   set.completedAt = set.completed ? new Date().toISOString() : null;
+  if (set.completed) {
+    // Later sets without a load inherit the one just used.
+    const key = weightField(exercise);
+    if (numberOrNull(set[key]) !== null) {
+      for (const item of exercise.sets) {
+        if (!item.completed && numberOrNull(item[key]) === null) item[key] = set[key];
+      }
+    }
+    state.focus = exercise.sets.some((item) => !item.completed)
+      ? { itemId: exercise.id, setId: null }
+      : { itemId: null, setId: null };
+  } else {
+    state.focus = { itemId: exercise.id, setId };
+  }
   touchSession(session);
   if (set.completed) startTimer(exercise.restSeconds, exercise.name);
   render();
 }
 
-function updateCardio(cardioId: string, field: CardioField, value: string): void {
+function findCardio(cardioId: string): { session: WorkoutSession; cardio: SessionCardio } | null {
   const session = activeSession();
   const cardio = session?.cardio?.find((item) => item.id === cardioId);
-  if (!session || !cardio) return;
+  return session && cardio ? { session, cardio } : null;
+}
 
-  cardio[field] = value;
-  touchSession(session);
+function updateCardio(cardioId: string, field: CardioField, value: string): void {
+  const found = findCardio(cardioId);
+  if (!found) return;
+
+  found.cardio[field] = value;
+  touchSession(found.session);
+}
+
+function stepCardio(cardioId: string, direction: number): void {
+  const found = findCardio(cardioId);
+  if (!found) return;
+
+  const current = numberOrNull(found.cardio.durationMinutes);
+  const next = current === null ? found.cardio.targetMinutes : Math.max(0, current + direction);
+  found.cardio.durationMinutes = String(next);
+  touchSession(found.session);
+  render();
+}
+
+function setCardioRpe(cardioId: string, value: string): void {
+  const found = findCardio(cardioId);
+  if (!found) return;
+
+  found.cardio.rpe = value;
+  touchSession(found.session);
+  render();
 }
 
 function toggleCardio(cardioId: string): void {
-  const session = activeSession();
-  const cardio = session?.cardio?.find((item) => item.id === cardioId);
-  if (!session || !cardio) return;
+  const found = findCardio(cardioId);
+  if (!found) return;
+  const { session, cardio } = found;
 
   if (!cardio.completed && (numberOrNull(cardio.durationMinutes) || 0) <= 0) {
-    document.querySelector<HTMLInputElement>(
-      `[data-cardio="${cardioId}"][data-cardio-field="durationMinutes"]`
-    )?.focus();
+    flagAttention("[data-stepper='duration']");
     showToast("유산소 시간을 먼저 입력하세요.");
     return;
   }
   if (!cardio.completed && numberOrNull(cardio.rpe) === null) {
-    document.querySelector<HTMLInputElement>(
-      `[data-cardio="${cardioId}"][data-cardio-field="rpe"]`
-    )?.focus();
+    flagAttention("[data-stepper='rpe']");
     showToast("유산소가 끝났을 때의 실제 RPE를 입력하세요.");
     return;
   }
 
   cardio.completed = !cardio.completed;
   cardio.completedAt = cardio.completed ? new Date().toISOString() : null;
+  state.focus = cardio.completed
+    ? { itemId: null, setId: null }
+    : { itemId: cardio.id, setId: null };
   touchSession(session);
   render();
 }
@@ -462,8 +587,9 @@ function addSet(exerciseId: string): void {
 
   const previousSet = exercise.sets.at(-1);
   const usesPounds = exerciseWeightUnit(exercise) === "lb";
+  const id = uid("set");
   exercise.sets.push({
-    id: uid("set"),
+    id,
     setNumber: exercise.sets.length + 1,
     setType: "working",
     ...(usesPounds
@@ -477,7 +603,14 @@ function addSet(exerciseId: string): void {
     previousWeightLb: null,
     previousReps: null
   });
+  state.focus = { itemId: exercise.id, setId: id };
   touchSession(session);
+  render();
+}
+
+function focusItem(itemId: string | null, setId: string | null = null): void {
+  state.focus = { itemId, setId };
+  saveLocalState();
   render();
 }
 
@@ -500,6 +633,7 @@ function finishWorkout() {
   session.notes = notesInput?.value?.trim() || session.notes || "";
   session.finishedAt = new Date().toISOString();
   state.finishSheetOpen = false;
+  state.focus = { itemId: null, setId: null };
   touchSession(session);
   dismissTimer();
   render();
@@ -509,6 +643,7 @@ function reopenWorkout(sessionId: string): void {
   const session = state.sessions.find((item) => item.id === sessionId);
   if (!session || session.date !== todayIso()) return;
   session.finishedAt = null;
+  state.focus = { itemId: null, setId: null };
   touchSession(session);
   render();
 }
@@ -524,6 +659,7 @@ function startTimer(seconds: number, exerciseName = ""): void {
     running: true,
     endsAt: Date.now() + duration * 1000,
     remaining: duration,
+    duration,
     exerciseName
   };
   saveLocalState();
@@ -549,13 +685,18 @@ function resumeTimer() {
   renderTimerBar();
 }
 
+function extendTimer(seconds: number): void {
+  const remaining = timerRemaining();
+  if (remaining <= 0) return;
+  state.timer.remaining = remaining + seconds;
+  state.timer.duration = Math.max(state.timer.duration || 0, remaining) + seconds;
+  if (state.timer.running && state.timer.endsAt) state.timer.endsAt += seconds * 1000;
+  saveLocalState();
+  renderTimerBar();
+}
+
 function dismissTimer() {
-  state.timer = {
-    running: false,
-    endsAt: null,
-    remaining: 0,
-    exerciseName: ""
-  };
+  state.timer = { ...EMPTY_TIMER };
   saveLocalState();
   renderTimerBar();
 }
@@ -567,7 +708,6 @@ function startTimerInterval() {
     if (!state.timer.running) return;
     const remaining = timerRemaining();
     state.timer.remaining = remaining;
-    renderTimerBar();
     if (remaining === 0) {
       state.timer.running = false;
       state.timer.endsAt = null;
@@ -575,6 +715,7 @@ function startTimerInterval() {
       if (timerInterval) clearInterval(timerInterval);
       showToast("휴식이 끝났습니다.");
     }
+    renderTimerBar();
   }, 500);
 }
 
@@ -584,30 +725,63 @@ function formatTimer(seconds: number): string {
   return `${minutes}:${remainder}`;
 }
 
+/**
+ * The timer row is built once per running/paused state. Ticks only update
+ * the time and the progress line, so a tap never lands on a replaced button.
+ */
 function renderTimerBar() {
-  const container = document.querySelector<HTMLInputElement>("#rest-timer");
+  const container = document.querySelector<HTMLElement>("#rest-timer");
   if (!container) return;
   const remaining = timerRemaining();
   const visible = remaining > 0 || state.timer.running;
+  const wasHidden = container.hidden;
   container.hidden = !visible;
-  document.body.classList.toggle("timer-visible", visible);
-  if (!visible) return;
+  if (!visible) {
+    container.innerHTML = "";
+    delete container.dataset.mode;
+    if (!wasHidden) syncDockHeight();
+    return;
+  }
 
-  container.innerHTML = `
-    <div class="timer-copy">
-      <span>${escapeHtml(state.timer.exerciseName || "휴식")}</span>
-      <strong>${formatTimer(remaining)}</strong>
-    </div>
-    <div class="timer-controls">
-      <button class="icon-button" data-action="${state.timer.running ? "timer-pause" : "timer-resume"}"
-        aria-label="${state.timer.running ? "휴식 타이머 일시정지" : "휴식 타이머 다시 시작"}"
-        title="${state.timer.running ? "일시정지" : "다시 시작"}">
-        ${state.timer.running ? "Ⅱ" : "▶"}
-      </button>
-      <button class="icon-button" data-action="timer-dismiss" aria-label="휴식 타이머 닫기" title="닫기">×</button>
-    </div>
-  `;
-  bindTimerEvents();
+  const mode = state.timer.running ? "running" : "paused";
+  if (container.dataset.mode !== mode) {
+    container.dataset.mode = mode;
+    container.innerHTML = `
+      <div class="timer-track" aria-hidden="true"><span class="timer-fill"></span></div>
+      <div class="timer-row">
+        <div class="timer-copy">
+          <span class="timer-label">${state.timer.running ? "휴식" : "일시정지"}</span>
+          <strong class="timer-time num"></strong>
+          <span class="timer-total num"></span>
+        </div>
+        <div class="timer-controls">
+          <button type="button" data-action="timer-extend" aria-label="휴식 30초 추가" title="30초 추가">+30</button>
+          <button type="button" data-action="${state.timer.running ? "timer-pause" : "timer-resume"}"
+            aria-label="${state.timer.running ? "휴식 타이머 일시정지" : "휴식 타이머 다시 시작"}"
+            title="${state.timer.running ? "일시정지" : "다시 시작"}">
+            ${icon(state.timer.running ? "pause" : "play", 20)}
+          </button>
+          <button type="button" data-action="timer-dismiss" aria-label="휴식 타이머 닫기" title="닫기">
+            ${icon("close", 20)}
+          </button>
+        </div>
+      </div>
+    `;
+    bindTimerEvents();
+  }
+
+  const duration = Math.max(state.timer.duration || 0, remaining, 1);
+  const time = container.querySelector<HTMLElement>(".timer-time");
+  const total = container.querySelector<HTMLElement>(".timer-total");
+  const fill = container.querySelector<HTMLElement>(".timer-fill");
+  if (time) time.textContent = formatTimer(remaining);
+  if (total) total.textContent = `/ ${formatTimer(duration)}`;
+  if (fill) fill.style.width = `${Math.min(100, (remaining / duration) * 100).toFixed(2)}%`;
+  container.setAttribute(
+    "aria-label",
+    `${state.timer.exerciseName ? `${state.timer.exerciseName} ` : ""}휴식 ${formatTimer(remaining)} 남음`
+  );
+  if (wasHidden) syncDockHeight();
 }
 
 function formatDateKorean(dateString: string): string {
@@ -636,14 +810,15 @@ function planActivityCount(plan: WorkoutPlan | null = state.plan): number {
   return planSetCount(plan) + (plan?.cardio || []).length;
 }
 
-function exerciseStartingLoad(exercise: PlanExercise): string {
+/** "82.5kg" or "140lb" when the plan prescribes a number, else "". */
+function exerciseNumericLoad(exercise: PlanExercise): string {
   if (numberOrNull(exercise.startingWeightLb) !== null) {
     return `${exercise.startingWeightLb}lb`;
   }
   if (numberOrNull(exercise.startingWeightKg) !== null) {
     return `${exercise.startingWeightKg}kg`;
   }
-  return exercise.startingLoad || "";
+  return "";
 }
 
 function exerciseWeightUnit(exercise: PlanExercise | SessionExercise): WeightUnit {
@@ -680,6 +855,87 @@ function readinessGuidance(value: Readiness): string {
   return state.plan?.readinessRules?.[value] || "목표 RPE를 우선해 수행합니다.";
 }
 
+const ICONS = {
+  today: `<path d="M3 9v6M6.5 6v12M6.5 12h11M17.5 6v12M21 9v6" />`,
+  history: `<path d="M4 6h16M4 12h16M4 18h10" />`,
+  progress: `<path d="M4 17l6-6 4 3 6-7M15 7h5v5" />`,
+  settings: `<path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><rect x="13" y="5" width="4" height="4" /><rect x="7" y="15" width="4" height="4" />`,
+  check: `<path d="M5 12.5l4.5 4.5L19 7.5" />`,
+  arrow: `<path d="M4 12h15M13 6l6 6-6 6" />`,
+  chevron: `<path d="M9 5l7 7-7 7" />`,
+  plus: `<path d="M12 5v14M5 12h14" />`,
+  minus: `<path d="M5 12h14" />`,
+  pause: `<path d="M8 5v14M16 5v14" />`,
+  play: `<path d="M8 5l11 7-11 7z" />`,
+  close: `<path d="M6 6l12 12M18 6L6 18" />`,
+  alert: `<rect x="3" y="3" width="18" height="18" /><path d="M12 7.5v6M12 16.5v.5" />`
+} as const;
+
+type IconName = keyof typeof ICONS;
+
+function icon(name: IconName, size = 20): string {
+  return `<svg class="icon" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${ICONS[name]}</svg>`;
+}
+
+function padIndex(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** "2:00" for a prescribed rest. */
+function formatRest(seconds: number): string {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function formatElapsed(startedAt?: string): string {
+  const started = Date.parse(startedAt || "");
+  if (!Number.isFinite(started)) return "00:00";
+  const total = Math.max(0, Math.floor((Date.now() - started) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const seconds = String(total % 60).padStart(2, "0");
+  return hours ? `${hours}:${minutes}:${seconds}` : `${minutes}:${seconds}`;
+}
+
+/** "11.29 일" */
+function todayLabel(): string {
+  const today = todayIso();
+  const weekday = new Intl.DateTimeFormat("ko-KR", { weekday: "short" })
+    .format(new Date(`${today}T12:00:00`));
+  return `${today.slice(5, 7)}.${today.slice(8, 10)} ${weekday}`;
+}
+
+/**
+ * Long coaching text: two lines by default, expands on tap. Open keys live in
+ * `expandedNotes` so a re-render (every stepper tap) keeps the text open.
+ */
+function renderClamp(key: string, text: string | undefined, className = ""): string {
+  if (!text) return "";
+  return `
+    <button type="button" class="clamp ${className}" data-action="toggle-clamp"
+      data-key="${escapeHtml(key)}" aria-expanded="${expandedNotes.has(key)}">
+      <span>${escapeHtml(text)}</span>
+    </button>
+  `;
+}
+
+function renderReadout(
+  cells: Array<[label: string, value: string, unit?: string, sub?: string]>,
+  className = ""
+): string {
+  return `
+    <div class="readout ${className}">
+      ${cells.map(([label, value, unit, sub]) => `
+        <div>
+          <span class="readout-label">${label}</span>
+          <strong class="readout-value">${value}${unit ? `<small>${unit}</small>` : ""}</strong>
+          ${sub ? `<span class="readout-sub">${sub}</span>` : ""}
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
 function renderReadiness(selected: Readiness): string {
   return `
     <div class="readiness" role="group" aria-label="오늘의 준비 상태">
@@ -695,56 +951,46 @@ function renderReadiness(selected: Readiness): string {
   `;
 }
 
-function renderPlanHeader(session: WorkoutSession | null = null): string {
+function renderReadinessSection(selected: Readiness): string {
+  return `
+    <section class="section readiness-section" aria-labelledby="readiness-heading">
+      <h2 class="section-label" id="readiness-heading">오늘의 준비 상태</h2>
+      ${renderReadiness(selected)}
+      ${renderClamp("guidance", readinessGuidance(selected), "guidance")}
+    </section>
+  `;
+}
+
+function renderPlanHeader(): string {
   const plan = state.plan;
-  const isRecoveryPlan = plan?.status === "recovery";
-  const progress = session
-    ? sessionProgress(session)
-    : { completed: 0, total: planActivityCount(plan), ratio: 0 };
   const stale = planNeedsRefresh(plan);
 
   return `
-    <header class="workout-header">
-      <div class="date-line">${formatDateKorean(todayIso())}</div>
-      <div class="title-row">
-        <div>
-          <h1>${escapeHtml(plan?.title || "오늘 프로그램 대기")}</h1>
-          <p>${escapeHtml(plan?.focus || "Codex가 생성한 프로그램이 여기에 표시됩니다.")}</p>
-        </div>
-        ${isRecoveryPlan ? `
-          <div class="progress-ring is-recovery" aria-label="오늘은 회복일">
-            <strong>회복</strong>
-          </div>
-        ` : `
-          <div class="progress-ring" style="--progress:${Math.round(progress.ratio * 100)}"
-            aria-label="${progress.completed} / ${progress.total} 운동 항목 완료">
-            <strong>${progress.completed}</strong>
-            <span>/${progress.total}</span>
-          </div>
-        `}
+    <header class="plan-header">
+      <div class="kicker-row">
+        <span class="kicker ${/[\u3131-\uD79D]/.test(plan?.phase || "오늘") ? "plain" : ""}">${escapeHtml(plan?.phase || "오늘의 프로그램")}</span>
+        ${plan ? `<span class="tag">Codex</span>` : ""}
       </div>
-      ${plan ? `
-        <div class="plan-facts">
-          ${isRecoveryPlan ? `
-            <span>근력운동 없음</span>
-            <span>선택 활동만</span>
-          ` : `
-            <span>${plan.estimatedMinutes || "-"}분</span>
-            <span>${planSetCount(plan)}세트</span>
-            ${planCardioMinutes(plan) ? `<span>유산소 ${planCardioMinutes(plan)}분</span>` : ""}
-          `}
-          <span>${escapeHtml(plan.phase || "Plan")}</span>
-          <span>Codex</span>
-        </div>
-      ` : ""}
+      <h1>${escapeHtml(plan?.title || "오늘 프로그램 대기")}</h1>
+      <p class="plan-focus">${escapeHtml(plan?.focus || "Codex가 생성한 프로그램이 여기에 표시됩니다.")}</p>
       ${stale ? `
-        <div class="notice warning">
-          <strong>오늘 날짜의 프로그램이 아닙니다.</strong>
-          <span>현재 파일: ${formatShortDate(plan?.date)}</span>
-        </div>
+        <p class="caution" role="status">
+          ${icon("alert", 16)}
+          <span><strong>오늘 날짜의 프로그램이 아닙니다.</strong> 현재 파일 ${formatShortDate(plan?.date)}</span>
+        </p>
       ` : ""}
     </header>
   `;
+}
+
+function renderPlanFacts(plan: WorkoutPlan): string {
+  const cardioMinutes = planCardioMinutes(plan);
+  return renderReadout([
+    ["예상 시간", plan.estimatedMinutes ? String(plan.estimatedMinutes) : "-", plan.estimatedMinutes ? "분" : ""],
+    ["근력", String(planSetCount(plan)), "세트"],
+    ["유산소", cardioMinutes ? String(cardioMinutes) : "-", cardioMinutes ? "분" : ""],
+    ["종목", String(plan.exercises.length + (plan.cardio || []).length), "개"]
+  ]);
 }
 
 function renderToday() {
@@ -753,7 +999,7 @@ function renderToday() {
       <section class="empty-state">
         <h1>오늘 프로그램 대기</h1>
         <p>프로그램 파일을 새로 불러오세요.</p>
-        <button class="primary-button" data-action="refresh">새로고침</button>
+        <button class="primary-button compact" data-action="refresh">새로고침</button>
       </section>
     `;
   }
@@ -762,22 +1008,26 @@ function renderToday() {
   const finished = !session ? latestTodaySession() : null;
   if (finished?.finishedAt) return renderFinishedWorkout(finished);
   if (state.plan.status === "recovery") return renderRecoveryDay();
+  if (session) return renderActiveWorkout(session);
 
   return `
-    ${renderPlanHeader(session)}
-    <section class="readiness-section">
-      <div class="section-heading">
-        <div>
-          <span class="section-kicker">컨디션</span>
-          <h2>오늘의 준비 상태</h2>
-        </div>
-        <span class="status-text">${readinessLabel(session?.readiness || state.preReadiness)}</span>
-      </div>
-      ${renderReadiness(session?.readiness || state.preReadiness)}
-      <p class="guidance">${escapeHtml(readinessGuidance(session?.readiness || state.preReadiness))}</p>
-    </section>
+    ${renderPlanHeader()}
+    ${renderPlanFacts(state.plan)}
+    ${renderReadinessSection(state.preReadiness)}
+    ${renderWorkoutPreview()}
+  `;
+}
 
-    ${session ? renderActiveWorkout(session) : renderWorkoutPreview()}
+function renderCoachNotes(summary: string, open = false): string {
+  const notes = state.plan?.coachNotes || [];
+  if (!notes.length) return "";
+  return `
+    <details class="notes-panel" ${open ? "open" : ""}>
+      <summary>${summary}</summary>
+      <ul>
+        ${notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}
+      </ul>
+    </details>
   `;
 }
 
@@ -787,35 +1037,29 @@ function renderRecoveryDay() {
   const actions = plan.recoveryActions || [];
   return `
     ${renderPlanHeader()}
-    <section class="content-section recovery-section">
-      <div class="section-heading">
-        <div>
-          <span class="section-kicker">오늘의 결정</span>
-          <h2>근력운동은 쉬어갑니다</h2>
-        </div>
-        <span class="status-text">회복 우선</span>
+    <div class="tag-row">
+      <span class="tag">근력운동 없음</span>
+      <span class="tag">선택 활동만</span>
+    </div>
+    <section class="section">
+      <div class="list-head">
+        <h2>근력운동은 쉬어갑니다</h2>
+        <span>회복 우선</span>
       </div>
-      <p class="recovery-guidance">${escapeHtml(plan.recoveryGuidance || "")}</p>
-      <div class="recovery-list">
+      ${plan.recoveryGuidance ? `<p class="section-note">${escapeHtml(plan.recoveryGuidance)}</p>` : ""}
+      <ol class="program-list">
         ${actions.map((action, index) => `
-          <div class="recovery-row">
-            <span>${String(index + 1).padStart(2, "0")}</span>
-            <div>
+          <li class="program-row recovery-row">
+            <span class="row-index num">${padIndex(index + 1)}</span>
+            <div class="recovery-main">
               <strong>${escapeHtml(action.title)}</strong>
               <p>${escapeHtml(action.detail)}</p>
             </div>
-          </div>
+          </li>
         `).join("")}
-      </div>
+      </ol>
     </section>
-    <section class="coach-notes">
-      <details open>
-        <summary>다음 근력운동 조건</summary>
-        <ul>
-          ${(plan.coachNotes || []).map((note) => `<li>${escapeHtml(note)}</li>`).join("")}
-        </ul>
-      </details>
-    </section>
+    ${renderCoachNotes("다음 근력운동 조건", true)}
   `;
 }
 
@@ -823,145 +1067,452 @@ function renderWorkoutPreview() {
   const plan = state.plan;
   if (!plan) return "";
   const assumptions = plan.assumptions || [];
+  const cardio = plan.cardio || [];
   return `
     ${assumptions.length ? `
-      <section class="notice assumption">
+      <section class="note-panel">
         <strong>초안의 전제</strong>
-        <span>${escapeHtml(assumptions[0])}</span>
+        ${renderClamp("assumption", assumptions[0])}
       </section>
     ` : ""}
-    <section class="content-section">
-      <div class="section-heading">
-        <div>
-          <span class="section-kicker">프로그램</span>
-          <h2>${plan.exercises.length}개 근력${(plan.cardio || []).length ? ` · ${(plan.cardio || []).length}개 유산소` : ""}</h2>
-        </div>
-        <span class="status-text">RPE 기준</span>
+    <section class="section">
+      <div class="list-head">
+        <h2>프로그램</h2>
+        <span>근력 ${plan.exercises.length}${cardio.length ? ` · 유산소 ${cardio.length}` : ""}</span>
       </div>
-      <div class="preview-list">
-        ${plan.exercises.map((exercise, index) => `
-          <div class="preview-row">
-            <span class="preview-index">${String(index + 1).padStart(2, "0")}</span>
-            <div>
-              <strong>${escapeHtml(exercise.name)}</strong>
-              <span>${escapeHtml(exercise.muscleGroup)} · ${exercise.targetSets} ×
-                ${exercise.repRange.join("-")} · ${exerciseStartingLoad(exercise) ? `${escapeHtml(exerciseStartingLoad(exercise))} · ` : ""}RPE ${exercise.targetRpe}</span>
-              ${exerciseWarmupText(exercise) ? `<small class="preview-warmup">웜업 ${escapeHtml(exerciseWarmupText(exercise))}</small>` : ""}
+      <ol class="program-list">
+        ${plan.exercises.map((exercise, index) => {
+          const warmups = (exercise.warmupSets || []).length;
+          return `
+            <li class="program-row">
+              <span class="row-index num">${padIndex(index + 1)}</span>
+              <div class="row-main">
+                <strong>${escapeHtml(exercise.name)}</strong>
+                <span>${escapeHtml(exercise.muscleGroup)}${warmups ? ` · 웜업 ${warmups}세트` : ""} · 휴식 ${formatRest(exercise.restSeconds)}</span>
+              </div>
+              <div class="row-side num">
+                <strong>${exercise.targetSets}×${exercise.repRange.join("–")}</strong>
+                <span>${escapeHtml(exerciseNumericLoad(exercise) || `RPE ${exercise.targetRpe}`)}</span>
+              </div>
+            </li>
+          `;
+        }).join("")}
+        ${cardio.map((item, index) => `
+          <li class="program-row">
+            <span class="row-index num">${padIndex(plan.exercises.length + index + 1)}</span>
+            <div class="row-main">
+              <strong>${escapeHtml(item.name)}</strong>
+              <span>유산소 · RPE ${item.rpeRange.join("–")}</span>
             </div>
-            <span class="rest-label">${Math.round(exercise.restSeconds / 30) * 0.5}분</span>
-          </div>
-        `).join("")}
-        ${(plan.cardio || []).map((cardio, index) => `
-          <div class="preview-row cardio-preview-row">
-            <span class="preview-index">${String(plan.exercises.length + index + 1).padStart(2, "0")}</span>
-            <div>
-              <strong>${escapeHtml(cardio.name)}</strong>
-              <span>유산소 · ${cardio.targetMinutes}분 · RPE ${cardio.rpeRange.join("-")}</span>
+            <div class="row-side num">
+              <strong>${item.targetMinutes}분</strong>
             </div>
-            <span class="rest-label">기록</span>
-          </div>
+          </li>
         `).join("")}
+      </ol>
+    </section>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Active workout. One item is open in the focus panel at a time; the queue
+// below lists every item and switches the focus. `state.focus` holds an
+// explicit choice; without one the first incomplete item and set are open.
+// ---------------------------------------------------------------------------
+
+type FocusTarget =
+  | { kind: "exercise"; exercise: SessionExercise; index: number; set: WorkoutSet | null }
+  | { kind: "cardio"; cardio: SessionCardio; index: number };
+
+function exerciseComplete(exercise: SessionExercise): boolean {
+  return exercise.sets.every((set) => set.completed);
+}
+
+function sessionHasOpenItems(session: WorkoutSession): boolean {
+  return (session.exercises || []).some((exercise) => !exerciseComplete(exercise))
+    || (session.cardio || []).some((item) => !item.completed);
+}
+
+function resolveFocus(session: WorkoutSession): FocusTarget | null {
+  const exercises = session.exercises || [];
+  const cardio = session.cardio || [];
+  const wanted = state.focus.itemId;
+  let exerciseIndex = wanted ? exercises.findIndex((item) => item.id === wanted) : -1;
+  let cardioIndex = wanted && exerciseIndex === -1
+    ? cardio.findIndex((item) => item.id === wanted)
+    : -1;
+
+  if (exerciseIndex === -1 && cardioIndex === -1) {
+    exerciseIndex = exercises.findIndex((item) => !exerciseComplete(item));
+    if (exerciseIndex === -1) cardioIndex = cardio.findIndex((item) => !item.completed);
+  }
+
+  if (exerciseIndex !== -1) {
+    const exercise = exercises[exerciseIndex];
+    const set = exercise.sets.find((item) => item.id === state.focus.setId)
+      || exercise.sets.find((item) => !item.completed)
+      || exercise.sets.at(-1)
+      || null;
+    return { kind: "exercise", exercise, index: exerciseIndex, set };
+  }
+  if (cardioIndex !== -1) {
+    return { kind: "cardio", cardio: cardio[cardioIndex], index: exercises.length + cardioIndex };
+  }
+  return null;
+}
+
+function setNumberOf(exercise: SessionExercise, set: WorkoutSet): number {
+  return set.setNumber ?? exercise.sets.indexOf(set) + 1;
+}
+
+/** "52.5×12" for a set cell; em dashes stand in for values not entered yet. */
+function setCellText(set: WorkoutSet): string {
+  const { value } = workoutSetRawWeight(set);
+  const reps = numberOrNull(set.reps);
+  return `${value === null ? "—" : trimNumber(value)}×${reps === null ? "—" : reps}`;
+}
+
+function completedSetsSummary(exercise: SessionExercise): string {
+  const sets = exercise.sets.filter((set) => set.completed);
+  if (!sets.length) return "";
+  const loads = sets.map(workoutSetLoadText);
+  return loads.every((load) => load === loads[0])
+    ? `${loads[0]} × ${sets.map((set) => set.reps).join(" · ")}`
+    : sets.map((set) => `${workoutSetLoadText(set)}×${set.reps}`).join(" · ");
+}
+
+function renderSessionProgress(session: WorkoutSession, focus: FocusTarget | null): string {
+  const progress = sessionProgress(session);
+  const exercises = session.exercises || [];
+  const cardio = session.cardio || [];
+  const selectedSetId = focus?.kind === "exercise" ? focus.set?.id : null;
+  const segments = [
+    ...exercises.flatMap((exercise) => exercise.sets.map((set) => (
+      set.completed ? "done" : set.id === selectedSetId ? "current" : ""
+    ))),
+    ...cardio.map((item) => (
+      item.completed ? "done" : focus?.kind === "cardio" && focus.cardio.id === item.id ? "current" : ""
+    ))
+  ];
+
+  return `
+    <div class="session-progress">
+      <div class="segments" role="img" style="--count:${Math.max(segments.length, 1)}"
+        aria-label="${progress.total}개 항목 중 ${progress.completed}개 완료">
+        ${segments.map((value) => `<i class="${value}"></i>`).join("")}
+      </div>
+      <div class="progress-caption">
+        <span><strong class="num">${progress.completed}/${progress.total}</strong> 완료</span>
+        ${focus
+          ? `<span>종목 <span class="num">${padIndex(focus.index + 1)}/${padIndex(exercises.length + cardio.length)}</span></span>`
+          : `<span>모든 항목 완료</span>`}
+      </div>
+    </div>
+  `;
+}
+
+function renderSubstitutions(key: string, label: string, items: string[]): { button: string; panel: string } {
+  if (!items.length) return { button: "", panel: "" };
+  const open = expandedNotes.has(key);
+  return {
+    button: `
+      <button type="button" class="text-button subtle" data-action="toggle-panel"
+        data-key="${escapeHtml(key)}" aria-expanded="${open}">${label}${icon("chevron", 14)}</button>
+    `,
+    panel: `
+      <div class="sub-panel" data-panel="${escapeHtml(key)}" ${open ? "" : "hidden"}>
+        <ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+      </div>
+    `
+  };
+}
+
+function renderExerciseFocus(
+  session: WorkoutSession,
+  focus: Extract<FocusTarget, { kind: "exercise" }>
+): string {
+  const { exercise, index, set } = focus;
+  const itemCount = (session.exercises || []).length + (session.cardio || []).length;
+  const unit = exerciseWeightUnit(exercise);
+  const field = weightField(exercise);
+  const step = weightStep(unit);
+  const prescription = [
+    `${exercise.targetSets} × ${exercise.repRange.join("–")}`,
+    exerciseNumericLoad(exercise),
+    `RPE ${exercise.targetRpe}`,
+    `휴식 ${formatRest(exercise.restSeconds)}`
+  ].filter(Boolean).join(" · ");
+  const warmup = exerciseWarmupText(exercise);
+  const substitutions = renderSubstitutions(`subs:${exercise.id}`, "대체 운동", exercise.substitutions || []);
+  const setNumber = set ? setNumberOf(exercise, set) : 0;
+  const rpe = set ? numberOrNull(set.rpe) : null;
+  const ids = set ? `data-exercise="${escapeHtml(exercise.id)}" data-set="${escapeHtml(set.id)}"` : "";
+
+  return `
+    <section class="focus" aria-label="현재 종목">
+      <div class="focus-kicker">
+        <span><span class="num">${padIndex(index + 1)}/${padIndex(itemCount)}</span> · ${escapeHtml(exercise.muscleGroup)}</span>
+        ${set ? `<span>세트 <span class="num">${setNumber}/${exercise.sets.length}</span></span>` : ""}
+      </div>
+      <h2 class="focus-title">${escapeHtml(exercise.name)}</h2>
+      <p class="focus-prescription">${escapeHtml(prescription)}</p>
+      ${exercise.startingLoad ? `<p class="warmup-line"><strong>중량</strong>${escapeHtml(exercise.startingLoad)}</p>` : ""}
+      ${warmup ? `<p class="warmup-line"><strong>웜업</strong>${escapeHtml(warmup)}</p>` : ""}
+      ${renderClamp(`cue:${exercise.id}`, exercise.cue)}
+
+      <div class="set-strip" role="group" aria-label="세트 선택"
+        style="--cols:${Math.min(Math.max(exercise.sets.length, 1), 4)}"
+        data-cols="${Math.min(Math.max(exercise.sets.length, 1), 4)}">
+        ${exercise.sets.map((item) => {
+          const selected = item.id === set?.id;
+          const number = setNumberOf(exercise, item);
+          const itemRpe = numberOrNull(item.rpe);
+          const stateLabel = item.completed ? "완료" : selected ? "입력 중" : "대기";
+          return `
+            <button type="button" class="set-cell ${item.completed ? "is-done" : ""} ${selected ? "is-selected" : ""}"
+              data-action="focus-set" data-exercise="${escapeHtml(exercise.id)}" data-set="${escapeHtml(item.id)}"
+              data-set-cell="${escapeHtml(item.id)}" aria-pressed="${selected}"
+              aria-label="${number}세트 ${stateLabel}">
+              <span class="set-cell-head">
+                <span>${number}세트</span>
+                <span class="set-cell-state">${item.completed
+                  ? `${itemRpe === null ? "" : `<span class="num">@${formatRpe(itemRpe)}</span>`}${icon("check", 13)}`
+                  : selected ? "지금" : ""}</span>
+              </span>
+              <span class="set-cell-value num">${setCellText(item)}</span>
+            </button>
+          `;
+        }).join("")}
+      </div>
+
+      ${set ? `
+        <div class="steppers">
+          <div class="stepper" data-stepper="weight">
+            <div class="stepper-head">
+              <span class="num">${unit.toUpperCase()}</span>
+              <span>${escapeHtml(previousSetText(set))}</span>
+            </div>
+            <input class="stepper-value" inputmode="decimal" autocomplete="off" enterkeyhint="done"
+              value="${escapeHtml(set[field])}" placeholder="—" ${ids} data-field="${field}"
+              aria-label="${escapeHtml(exercise.name)} ${setNumber}세트 중량 ${unit}" />
+            <div class="stepper-buttons">
+              <button type="button" data-action="step" data-step="weight" data-delta="-1" ${ids}
+                aria-label="중량 ${step}${unit} 감소">−${step}</button>
+              <button type="button" data-action="step" data-step="weight" data-delta="1" ${ids}
+                aria-label="중량 ${step}${unit} 증가">+${step}</button>
+            </div>
+          </div>
+          <div class="stepper" data-stepper="reps">
+            <div class="stepper-head">
+              <span>횟수</span>
+              <span>목표 ${exercise.repRange.join("–")}</span>
+            </div>
+            <input class="stepper-value" inputmode="numeric" autocomplete="off" enterkeyhint="done"
+              value="${escapeHtml(set.reps)}" placeholder="${exercise.repRange.join("–")}" ${ids} data-field="reps"
+              aria-label="${escapeHtml(exercise.name)} ${setNumber}세트 반복수" />
+            <div class="stepper-buttons">
+              <button type="button" data-action="step" data-step="reps" data-delta="-1" ${ids}
+                aria-label="반복수 1회 감소">−1</button>
+              <button type="button" data-action="step" data-step="reps" data-delta="1" ${ids}
+                aria-label="반복수 1회 증가">+1</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="rpe-block" data-stepper="rpe">
+          <div class="stepper-head">
+            <span class="num">RPE</span>
+            <span>목표 ${exercise.targetRpe}${rpe !== null && !RPE_OPTIONS.includes(rpe) ? ` · 기록 ${formatRpe(rpe)}` : ""}</span>
+          </div>
+          <div class="rpe-scale" role="group" aria-label="${setNumber}세트 RPE 선택">
+            ${RPE_OPTIONS.map((value) => `
+              <button type="button" class="${rpe === value ? "selected" : ""}" data-action="set-rpe"
+                data-value="${value}" ${ids} aria-pressed="${rpe === value}">${value}</button>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="focus-footer">
+        <button type="button" class="text-button" data-action="add-set" data-exercise="${escapeHtml(exercise.id)}">
+          ${icon("plus", 14)}세트 추가
+        </button>
+        ${set?.completed ? `
+          <button type="button" class="text-button subtle" data-action="toggle-set" ${ids}>${setNumber}세트 완료 취소</button>
+        ` : ""}
+        ${substitutions.button}
+      </div>
+      ${substitutions.panel}
+    </section>
+  `;
+}
+
+function renderCardioFocus(
+  session: WorkoutSession,
+  focus: Extract<FocusTarget, { kind: "cardio" }>
+): string {
+  const { cardio, index } = focus;
+  const itemCount = (session.exercises || []).length + (session.cardio || []).length;
+  const rpe = numberOrNull(cardio.rpe);
+  const id = `data-cardio="${escapeHtml(cardio.id)}"`;
+  const substitutions = renderSubstitutions(`subs:${cardio.id}`, "대체 유산소", cardio.substitutions || []);
+
+  return `
+    <section class="focus" aria-label="현재 유산소">
+      <div class="focus-kicker">
+        <span><span class="num">${padIndex(index + 1)}/${padIndex(itemCount)}</span> · 유산소</span>
+        <span>${cardio.completed ? "완료" : "입력 중"}</span>
+      </div>
+      <h2 class="focus-title">${escapeHtml(cardio.name)}</h2>
+      <p class="focus-prescription">${cardio.targetMinutes}분 · RPE ${cardio.rpeRange.join("–")}</p>
+      ${renderClamp(`cue:${cardio.id}`, cardio.cue)}
+
+      <div class="steppers">
+        <div class="stepper" data-stepper="duration">
+          <div class="stepper-head">
+            <span>시간</span>
+            <span>목표 ${cardio.targetMinutes}분</span>
+          </div>
+          <input class="stepper-value" inputmode="decimal" autocomplete="off" enterkeyhint="done"
+            value="${escapeHtml(cardio.durationMinutes)}" placeholder="${cardio.targetMinutes}"
+            ${id} data-cardio-field="durationMinutes" aria-label="${escapeHtml(cardio.name)} 시간(분)" />
+          <div class="stepper-buttons">
+            <button type="button" data-action="step-cardio" data-delta="-1" ${id} aria-label="1분 감소">−1</button>
+            <button type="button" data-action="step-cardio" data-delta="1" ${id} aria-label="1분 증가">+1</button>
+          </div>
+        </div>
+        <div class="mini-fields">
+          <label class="mini-field">
+            <span class="stepper-head"><span>거리</span><span>km</span></span>
+            <input inputmode="decimal" autocomplete="off" enterkeyhint="done"
+              value="${escapeHtml(cardio.distanceKm)}" placeholder="선택" ${id} data-cardio-field="distanceKm" />
+          </label>
+          <label class="mini-field">
+            <span class="stepper-head"><span>평균 심박</span><span>bpm</span></span>
+            <input inputmode="numeric" autocomplete="off" enterkeyhint="done"
+              value="${escapeHtml(cardio.averageHeartRate)}" placeholder="선택" ${id} data-cardio-field="averageHeartRate" />
+          </label>
+        </div>
+      </div>
+
+      <div class="rpe-block" data-stepper="rpe">
+        <div class="stepper-head">
+          <span class="num">RPE</span>
+          <span>목표 ${cardio.rpeRange.join("–")}${rpe !== null && !CARDIO_RPE_OPTIONS.includes(rpe) ? ` · 기록 ${formatRpe(rpe)}` : ""}</span>
+        </div>
+        <div class="rpe-scale" role="group" aria-label="유산소 RPE 선택">
+          ${CARDIO_RPE_OPTIONS.map((value) => `
+            <button type="button" class="${rpe === value ? "selected" : ""}" data-action="set-cardio-rpe"
+              data-value="${value}" ${id} aria-pressed="${rpe === value}">${value}</button>
+          `).join("")}
+        </div>
+      </div>
+
+      ${cardio.completed || substitutions.button ? `
+        <div class="focus-footer">
+          ${cardio.completed ? `
+            <button type="button" class="text-button subtle" data-action="toggle-cardio" ${id}>유산소 완료 취소</button>
+          ` : "<span></span>"}
+          ${substitutions.button}
+        </div>
+      ` : ""}
+      ${substitutions.panel}
+    </section>
+  `;
+}
+
+function renderAllDone(): string {
+  return `
+    <section class="focus-done" aria-label="모든 항목 완료">
+      <span class="done-mark">${icon("check", 16)}</span>
+      <div>
+        <h2>모든 항목 완료</h2>
+        <p>세션 RPE와 메모를 남기고 저장합니다. 아래 목록에서 기록을 고칠 수 있습니다.</p>
       </div>
     </section>
-    <div class="primary-action">
-      <button class="primary-button" data-action="start-workout">운동 시작</button>
-    </div>
+  `;
+}
+
+function renderQueue(session: WorkoutSession, focus: FocusTarget | null): string {
+  const exercises = session.exercises || [];
+  const cardio = session.cardio || [];
+  const doneItems = exercises.filter(exerciseComplete).length + cardio.filter((item) => item.completed).length;
+
+  const row = (
+    id: string,
+    index: number,
+    name: string,
+    detail: string,
+    count: string,
+    complete: boolean,
+    focused: boolean
+  ) => `
+    <li>
+      <button type="button" class="queue-row ${complete ? "is-done" : ""} ${focused ? "is-focus" : ""}"
+        data-action="focus-item" data-item="${escapeHtml(id)}" aria-current="${focused}">
+        <span class="queue-mark">${complete ? icon("check", 14) : `<span class="num">${padIndex(index)}</span>`}</span>
+        <span class="row-main">
+          <strong>${escapeHtml(name)}</strong>
+          <span>${escapeHtml(detail)}</span>
+        </span>
+        <span class="queue-count num">${count}</span>
+      </button>
+    </li>
+  `;
+
+  return `
+    <section class="queue" aria-labelledby="queue-heading">
+      <div class="list-head">
+        <h2 id="queue-heading">전체 종목</h2>
+        <span>${doneItems} / ${exercises.length + cardio.length} 완료</span>
+      </div>
+      <ol class="queue-list">
+        ${exercises.map((exercise, index) => {
+          const done = exercise.sets.filter((set) => set.completed).length;
+          const detail = done
+            ? completedSetsSummary(exercise)
+            : [
+              `${exercise.targetSets} × ${exercise.repRange.join("–")}`,
+              exerciseNumericLoad(exercise)
+            ].filter(Boolean).join(" · ");
+          return row(
+            exercise.id,
+            index + 1,
+            exercise.name,
+            `${exercise.muscleGroup} · ${detail}`,
+            `${done}/${exercise.sets.length}`,
+            exerciseComplete(exercise),
+            focus?.kind === "exercise" && focus.exercise.id === exercise.id
+          );
+        }).join("")}
+        ${cardio.map((item, index) => row(
+          item.id,
+          exercises.length + index + 1,
+          item.name,
+          item.completed
+            ? `유산소 · ${formatCardioSummary(item)}`
+            : `유산소 · ${item.targetMinutes}분 · RPE ${item.rpeRange.join("–")}`,
+          `${item.completed ? 1 : 0}/1`,
+          item.completed,
+          focus?.kind === "cardio" && focus.cardio.id === item.id
+        )).join("")}
+      </ol>
+    </section>
   `;
 }
 
 function renderActiveWorkout(session: WorkoutSession): string {
+  const focus = resolveFocus(session);
   return `
-    <section class="content-section workout-section">
-      <div class="section-heading">
-        <div>
-          <span class="section-kicker">작업 세트 · 유산소</span>
-          <h2>운동 기록</h2>
-        </div>
-        <span class="status-text">자동 저장</span>
-      </div>
-      <div class="exercise-list">
-        ${session.exercises.map(renderExercise).join("")}
-        ${(session.cardio || []).map(renderCardio).join("")}
-      </div>
-    </section>
-    <section class="coach-notes">
-      <details>
-        <summary>오늘의 코칭 메모</summary>
-        <ul>
-          ${(state.plan?.coachNotes || []).map((note) => `<li>${escapeHtml(note)}</li>`).join("")}
-        </ul>
-      </details>
-    </section>
-    <div class="primary-action">
-      <button class="primary-button" data-action="open-finish">운동 완료</button>
-    </div>
-  `;
-}
-
-function renderCardio(cardio: SessionCardio): string {
-  const progress = cardio.completed ? 1 : 0;
-  return `
-    <article class="exercise-card cardio-card ${cardio.completed ? "is-complete" : ""}"
-      style="--exercise-progress:${progress * 100}%">
-      <header class="exercise-header">
-        <div>
-          <span class="exercise-muscle">유산소</span>
-          <h3>${escapeHtml(cardio.name)}</h3>
-        </div>
-        <div class="exercise-target">
-          <strong>${cardio.targetMinutes}분</strong>
-          <span>RPE ${cardio.rpeRange.join("-")}</span>
-        </div>
-      </header>
-      <div class="exercise-progress" aria-label="${cardio.completed ? "유산소 완료" : "유산소 미완료"}">
-        <span style="width:var(--exercise-progress)"></span>
-      </div>
-      ${cardio.cue ? `<p class="exercise-cue">${escapeHtml(cardio.cue)}</p>` : ""}
-      <div class="cardio-grid cardio-labels" aria-hidden="true">
-        <span>시간</span><span>거리</span><span>평균 심박</span><span>RPE</span><span>완료</span>
-      </div>
-      <div class="cardio-grid cardio-row ${cardio.completed ? "completed" : ""}">
-        <label>
-          <span class="sr-only">${cardio.name} 시간(분)</span>
-          <input inputmode="decimal" value="${escapeHtml(cardio.durationMinutes)}"
-            data-cardio="${cardio.id}" data-cardio-field="durationMinutes"
-            min="1" max="600" placeholder="${cardio.targetMinutes}" />
-          <small>분</small>
-        </label>
-        <label>
-          <span class="sr-only">${cardio.name} 거리(km)</span>
-          <input inputmode="decimal" value="${escapeHtml(cardio.distanceKm)}"
-            data-cardio="${cardio.id}" data-cardio-field="distanceKm"
-            min="0" step="0.1" placeholder="선택" />
-          <small>km</small>
-        </label>
-        <label>
-          <span class="sr-only">${cardio.name} 평균 심박수</span>
-          <input inputmode="numeric" value="${escapeHtml(cardio.averageHeartRate)}"
-            data-cardio="${cardio.id}" data-cardio-field="averageHeartRate"
-            min="20" max="250" placeholder="선택" />
-          <small>bpm</small>
-        </label>
-        <label>
-          <span class="sr-only">${cardio.name} RPE</span>
-          <input inputmode="decimal" value="${escapeHtml(cardio.rpe)}"
-            data-cardio="${cardio.id}" data-cardio-field="rpe"
-            min="1" max="10" step="0.5" placeholder="${cardio.rpeRange.join("-")}" />
-          <small>1–10</small>
-        </label>
-        <button class="check-button" data-action="toggle-cardio" data-cardio="${cardio.id}"
-          aria-label="${cardio.completed ? "유산소 완료 취소" : "유산소 완료"}"
-          aria-pressed="${cardio.completed}" title="${cardio.completed ? "완료 취소" : "완료"}">✓</button>
-      </div>
-      ${cardio.substitutions?.length ? `
-        <footer class="exercise-footer cardio-footer">
-          <details class="substitution">
-            <summary>대체 유산소</summary>
-            <span>${cardio.substitutions.map(escapeHtml).join(" · ")}</span>
-          </details>
-        </footer>
-      ` : ""}
-    </article>
+    ${renderSessionProgress(session, focus)}
+    ${focus === null
+      ? renderAllDone()
+      : focus.kind === "exercise"
+        ? renderExerciseFocus(session, focus)
+        : renderCardioFocus(session, focus)}
+    ${renderQueue(session, focus)}
+    ${renderReadinessSection(session.readiness || state.preReadiness)}
+    ${renderCoachNotes("오늘의 코칭 메모")}
   `;
 }
 
@@ -971,88 +1522,6 @@ function previousSetText(set: WorkoutSet): string {
   if (pounds !== null) return `이전 ${pounds}lb×${set.previousReps}`;
   const weight = numberOrNull(set.previousWeightKg);
   return weight === null ? `이전 ×${set.previousReps}` : `이전 ${weight}kg×${set.previousReps}`;
-}
-
-function renderExercise(exercise: SessionExercise): string {
-  const completedCount = exercise.sets.filter((set) => set.completed).length;
-  const nextSet = exercise.sets.find((set) => !set.completed);
-  const progress = exercise.sets.length ? completedCount / exercise.sets.length : 0;
-  const weightUnit = exerciseWeightUnit(exercise);
-  const weightField: "weightKg" | "weightLb" = weightUnit === "lb" ? "weightLb" : "weightKg";
-  return `
-    <article class="exercise-card ${progress === 1 ? "is-complete" : ""}"
-      style="--exercise-progress:${Math.round(progress * 100)}%">
-      <header class="exercise-header">
-        <div>
-          <span class="exercise-muscle">${escapeHtml(exercise.muscleGroup)}</span>
-          <h3>${escapeHtml(exercise.name)}</h3>
-        </div>
-        <div class="exercise-target">
-          <strong>${exercise.targetSets} × ${exercise.repRange.join("-")}</strong>
-          <span>${exerciseStartingLoad(exercise) ? `${escapeHtml(exerciseStartingLoad(exercise))} · ` : ""}RPE ${exercise.targetRpe} · ${exercise.restSeconds}초</span>
-        </div>
-      </header>
-      <div class="exercise-progress" aria-label="${completedCount} / ${exercise.sets.length}세트 완료">
-        <span style="width:var(--exercise-progress)"></span>
-      </div>
-      <div class="exercise-progress-copy">
-        <span>${nextSet ? `${nextSet.setNumber}세트 입력 차례` : "모든 세트 완료"}</span>
-        <strong>${completedCount}/${exercise.sets.length}</strong>
-      </div>
-      ${exercise.cue ? `<p class="exercise-cue">${escapeHtml(exercise.cue)}</p>` : ""}
-      ${exerciseWarmupText(exercise) ? `
-        <p class="warmup-prescription">
-          <strong>웜업</strong>
-          <span>${escapeHtml(exerciseWarmupText(exercise))}</span>
-        </p>
-      ` : ""}
-      <div class="set-grid set-labels" aria-hidden="true">
-        <span>세트</span><span>${weightUnit}</span><span>횟수</span><span>RPE</span><span>완료</span>
-      </div>
-      <div class="sets">
-        ${exercise.sets.map((set) => `
-          <div class="set-grid set-row ${set.completed ? "completed" : ""} ${nextSet?.id === set.id ? "current" : ""}">
-            <div class="set-identity">
-              <strong>${set.setNumber}</strong>
-              <span>${previousSetText(set)}</span>
-            </div>
-            <label>
-              <span class="sr-only">${exercise.name} ${set.setNumber}세트 중량</span>
-              <input inputmode="decimal" value="${escapeHtml(set[weightField])}"
-                data-exercise="${exercise.id}" data-set="${set.id}" data-field="${weightField}"
-                placeholder="0" />
-            </label>
-            <label>
-              <span class="sr-only">${exercise.name} ${set.setNumber}세트 반복수</span>
-              <input inputmode="numeric" value="${escapeHtml(set.reps)}"
-                data-exercise="${exercise.id}" data-set="${set.id}" data-field="reps"
-                min="1" placeholder="${exercise.repRange.join("-")}" />
-            </label>
-            <label>
-              <span class="sr-only">${exercise.name} ${set.setNumber}세트 RPE</span>
-              <input inputmode="decimal" value="${escapeHtml(set.rpe)}"
-                data-exercise="${exercise.id}" data-set="${set.id}" data-field="rpe"
-                min="1" max="10" step="0.5" placeholder="${exercise.targetRpe}" />
-            </label>
-            <button class="check-button" data-action="toggle-set" data-exercise="${exercise.id}"
-              data-set="${set.id}" aria-label="${set.completed ? "세트 완료 취소" : "세트 완료"}"
-              aria-pressed="${set.completed}" title="${set.completed ? "완료 취소" : "완료"}">✓</button>
-          </div>
-        `).join("")}
-      </div>
-      <footer class="exercise-footer">
-        <button class="text-button" data-action="add-set" data-exercise="${exercise.id}">
-          <span aria-hidden="true">＋</span> 세트 추가
-        </button>
-        ${exercise.substitutions?.length ? `
-          <details class="substitution">
-            <summary>대체 운동</summary>
-            <span>${exercise.substitutions.map(escapeHtml).join(" · ")}</span>
-          </details>
-        ` : ""}
-      </footer>
-    </article>
-  `;
 }
 
 function renderFinishedWorkout(session: WorkoutSession): string {
@@ -1067,49 +1536,57 @@ function renderFinishedWorkout(session: WorkoutSession): string {
   );
 
   return `
-    ${renderPlanHeader(session)}
-    <section class="completion-hero">
-      <div class="completion-mark" aria-hidden="true">✓</div>
-      <h2>오늘 운동 완료</h2>
-      <p>${completedSets(session).length}세트${cardioMinutes ? ` · 유산소 ${cardioMinutes}분` : ""} · ${durationMinutes}분 · 세션 RPE
-        ${session.sessionRpe ?? "-"}</p>
-    </section>
-    <section class="content-section">
-      <div class="section-heading">
+    ${renderPlanHeader()}
+    <section class="complete-panel" aria-labelledby="complete-heading">
+      <div class="complete-head">
+        <span class="done-mark">${icon("check", 16)}</span>
         <div>
-          <span class="section-kicker">요약</span>
-          <h2>수행 기록</h2>
+          <h2 id="complete-heading">오늘 운동 완료</h2>
+          <p>${formatShortDate(session.date)}</p>
         </div>
-        <span class="status-text">${formatShortDate(session.date)}</span>
       </div>
-      <div class="summary-list">
+      ${renderReadout([
+        ["완료 세트", String(completedSets(session).length), "세트"],
+        ["유산소", cardioMinutes ? String(cardioMinutes) : "-", cardioMinutes ? "분" : ""],
+        ["소요 시간", Number.isFinite(durationMinutes) ? String(durationMinutes) : "-", Number.isFinite(durationMinutes) ? "분" : ""],
+        ["세션 RPE", session.sessionRpe === null || session.sessionRpe === undefined ? "-" : String(session.sessionRpe)]
+      ])}
+    </section>
+    <section class="section">
+      <div class="list-head">
+        <h2>수행 기록</h2>
+        <span>${session.exercises.length + cardio.length}개 종목</span>
+      </div>
+      <ul class="summary-list">
         ${session.exercises.map((exercise) => {
           const sets = exercise.sets.filter((set) => set.completed);
           return `
-            <div class="summary-row">
-              <div>
+            <li class="summary-row">
+              <div class="row-main">
                 <strong>${escapeHtml(exercise.name)}</strong>
                 <span>${escapeHtml(exercise.muscleGroup)}</span>
               </div>
-              <span>${sets.map((set) => {
-                const type = set.setType === "warmup" ? "워밍업 " : "";
-                return `${type}${workoutSetLoadText(set)} × ${set.reps}`;
-              }).join(" · ") || "기록 없음"}</span>
-            </div>
+              <span>${sets.some((set) => set.setType === "warmup")
+                ? sets.map((set) => {
+                  const type = set.setType === "warmup" ? "워밍업 " : "";
+                  return `${type}${escapeHtml(workoutSetLoadText(set))} × ${escapeHtml(set.reps)}`;
+                }).join(" · ")
+                : escapeHtml(completedSetsSummary(exercise)) || "기록 없음"}</span>
+            </li>
           `;
         }).join("")}
         ${cardio.map((item) => `
-          <div class="summary-row">
-            <div>
+          <li class="summary-row">
+            <div class="row-main">
               <strong>${escapeHtml(item.name)}</strong>
               <span>유산소</span>
             </div>
             <span>${formatCardioSummary(item)}</span>
-          </div>
+          </li>
         `).join("")}
-      </div>
+      </ul>
     </section>
-    <div class="secondary-action">
+    <div class="inline-action">
       <button class="secondary-button" data-action="reopen" data-session="${session.id}">기록 수정</button>
     </div>
   `;
@@ -1141,10 +1618,15 @@ function setsTonnage(sets: WorkoutSet[]): number {
   return sets.reduce((total, set) => total + setTonnage(set), 0);
 }
 
+/** Value and unit separately, so the unit can be set smaller than the number. */
+function tonnageParts(value: number): [value: string, unit: string] {
+  if (!value) return ["-", ""];
+  if (value >= 1000) return [(value / 1000).toFixed(1), "t"];
+  return [String(Math.round(value)), "kg"];
+}
+
 function formatTonnage(value: number): string {
-  if (!value) return "-";
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}t`;
-  return `${Math.round(value)}kg`;
+  return tonnageParts(value).join("");
 }
 
 function averageRpe(sets: WorkoutSet[]): number | null {
@@ -1293,32 +1775,16 @@ function renderHistory() {
       <h1>운동 기록</h1>
       <p>수행량과 실제 강도를 세션별로 비교합니다.</p>
     </header>
-    <section class="history-overview" aria-label="전체 운동 기록 요약">
-      <div>
-        <span>전체 세션</span>
-        <strong>${sessions.length}</strong>
-        <small>회</small>
-      </div>
-      <div>
-        <span>작업 세트</span>
-        <strong>${allWorkingSets.length}</strong>
-        <small>세트</small>
-      </div>
-      <div>
-        <span>누적 볼륨</span>
-        <strong>${formatTonnage(totalTonnage)}</strong>
-        <small>중량 × 횟수</small>
-      </div>
-      <div>
-        <span>유산소</span>
-        <strong>${totalCardioMinutes}분</strong>
-        <small>완료 시간</small>
-      </div>
-    </section>
+    ${renderReadout([
+      ["전체 세션", String(sessions.length), "회"],
+      ["작업 세트", String(allWorkingSets.length), "세트"],
+      ["누적 볼륨", ...tonnageParts(totalTonnage)],
+      ["유산소", String(totalCardioMinutes), "분"]
+    ], "compact")}
     <section class="content-section">
       <div class="section-heading">
         <div>
-          <span class="section-kicker">최근 순</span>
+          <span class="section-kicker plain">최근 순</span>
           <h2>세션 타임라인</h2>
         </div>
       </div>
@@ -1356,7 +1822,7 @@ function renderHistory() {
                   </div>
                   ${renderMuscleDistribution(session)}
                 </div>
-                <span class="disclosure" aria-hidden="true">›</span>
+                <span class="disclosure">${icon("chevron", 16)}</span>
               </summary>
               <div class="history-detail">
                 <div class="history-session-stats">
@@ -1527,15 +1993,16 @@ function renderWeekStrip(today: string): string {
   const hasHistory = state.sessions.some((session) => (
     isSettledSession(session, today) && (completedSets(session).length || completedCardio(session).length)
   ));
-  const cells: Array<[string, string, string]> = [
-    ["세션", `${recent.sessions}`, prior ? `평균 ${formatAverage(prior.sessions)}` : ""],
-    ["작업 세트", `${recent.workingSets}`, prior ? `평균 ${formatAverage(prior.workingSets)}` : ""],
+  const cells: Array<[label: string, value: string, unit: string, comparison: string]> = [
+    ["세션", `${recent.sessions}`, "", prior ? `평균 ${formatAverage(prior.sessions)}` : ""],
+    ["작업 세트", `${recent.workingSets}`, "", prior ? `평균 ${formatAverage(prior.workingSets)}` : ""],
     [
       "수행률",
-      recent.adherence === null ? "-" : `${Math.round(recent.adherence * 100)}%`,
+      recent.adherence === null ? "-" : `${Math.round(recent.adherence * 100)}`,
+      recent.adherence === null ? "" : "%",
       prior?.adherence === null || !prior ? "" : `이전 ${Math.round(prior.adherence * 100)}%`
     ],
-    ["유산소", `${Math.round(recent.cardioMinutes)}분`, prior ? `평균 ${Math.round(prior.cardioMinutes)}분` : ""]
+    ["유산소", `${Math.round(recent.cardioMinutes)}`, "분", prior ? `평균 ${Math.round(prior.cardioMinutes)}분` : ""]
   ];
 
   if (!hasHistory) {
@@ -1543,7 +2010,7 @@ function renderWeekStrip(today: string): string {
       <section class="content-section" aria-labelledby="week-heading">
         <div class="section-heading">
           <div>
-            <span class="section-kicker">최근 7일</span>
+            <span class="section-kicker plain">최근 7일</span>
             <h2 id="week-heading">훈련량</h2>
           </div>
         </div>
@@ -1556,20 +2023,12 @@ function renderWeekStrip(today: string): string {
     <section class="content-section week-section" aria-labelledby="week-heading">
       <div class="section-heading">
         <div>
-          <span class="section-kicker">최근 7일</span>
+          <span class="section-kicker plain">최근 7일</span>
           <h2 id="week-heading">훈련량</h2>
         </div>
         <span class="status-text">${formatCompactDate(shiftIsoDate(endDate, -6))}–${formatCompactDate(endDate)}</span>
       </div>
-      <div class="week-strip">
-        ${cells.map(([label, value, comparison]) => `
-          <div>
-            <span>${label}</span>
-            <strong>${value}</strong>
-            ${comparison ? `<small>${comparison}</small>` : ""}
-          </div>
-        `).join("")}
-      </div>
+      ${renderReadout(cells)}
       <p class="section-note">${prior
         ? "평균·이전은 그 전 3주의 주당 값입니다."
         : "이전 기록이 1주 이상 쌓이면 주당 평균과 비교합니다."}</p>
@@ -1578,37 +2037,43 @@ function renderWeekStrip(today: string): string {
   `;
 }
 
+/** Block meter: one cell is one working set, outlined cells are the weekly target. */
 function renderMuscleVolume(today: string): string {
   const rows = muscleVolume(state.sessions, today);
   const [targetLow, targetHigh] = WEEKLY_SET_TARGET;
-  const scaleMax = Math.max(
-    targetHigh + 4,
+  const cellCount = Math.ceil(Math.max(
+    targetHigh + 2,
     ...rows.map((row) => Math.max(row.recentSets, row.priorWeeklyAverage || 0) + 1)
-  );
-  const percent = (value: number) => `${((value / scaleMax) * 100).toFixed(2)}%`;
+  ));
   const hasPrior = rows.some((row) => row.priorWeeklyAverage !== null);
+  const cells = (filled: number) => Array.from({ length: cellCount }, (_, index) => {
+    const position = index + 1;
+    if (position <= filled) return `<i class="filled"></i>`;
+    return position >= targetLow && position <= targetHigh ? `<i class="target"></i>` : `<i></i>`;
+  }).join("");
 
   return `
     <div class="volume-block" role="group" aria-labelledby="volume-heading">
       <div class="subsection-heading">
         <h3 id="volume-heading">부위별 작업 세트</h3>
-        <span>목표 ${targetLow}–${targetHigh}세트</span>
+        <span>1칸 = 1세트</span>
       </div>
       ${rows.length ? `
-        <div class="volume-legend" aria-hidden="true">
-          <span><i class="key-bar"></i>최근 7일</span>
-          ${hasPrior ? `<span><i class="key-avg"></i>이전 3주 평균</span>` : ""}
-          <span><i class="key-band"></i>목표 범위</span>
+        <div class="volume-scale" aria-hidden="true">
+          <span></span>
+          <div class="volume-cells" style="--cells:${cellCount}">
+            <span style="grid-column:${targetLow} / ${targetHigh + 1}">목표 ${targetLow}–${targetHigh}</span>
+          </div>
+          <span></span>
         </div>
         <ul class="volume-list">
           ${rows.map((row) => `
             <li class="volume-row">
               <span class="volume-name">${escapeHtml(row.muscleGroup)}</span>
-              <span class="volume-track" aria-hidden="true">
-                <span class="volume-band" style="left:${percent(targetLow)};width:${percent(targetHigh - targetLow)}"></span>
-                <span class="volume-bar" style="width:${percent(row.recentSets)}"></span>
+              <span class="volume-cells" style="--cells:${cellCount}" aria-hidden="true">
+                ${cells(row.recentSets)}
                 ${row.priorWeeklyAverage !== null ? `
-                  <span class="volume-avg" style="left:${percent(row.priorWeeklyAverage)}"></span>
+                  <span class="volume-avg" style="left:${((row.priorWeeklyAverage / cellCount) * 100).toFixed(2)}%"></span>
                 ` : ""}
               </span>
               <span class="volume-value">
@@ -1621,9 +2086,14 @@ function renderMuscleVolume(today: string): string {
             </li>
           `).join("")}
         </ul>
+        <div class="volume-legend" aria-hidden="true">
+          <span><i class="key-bar"></i>최근 7일</span>
+          ${hasPrior ? `<span><i class="key-avg"></i>이전 3주 평균</span>` : ""}
+          <span><i class="key-band"></i>목표 범위</span>
+        </div>
         <p class="section-note">워밍업을 뺀 직접 세트입니다. 복합 운동은 기록된 주 부위 하나로 셉니다.</p>
       ` : `
-        <div class="empty-inline keep-words">최근 4주에 완료한 작업 세트가 없습니다.</div>
+        <p class="section-note">최근 4주에 완료한 작업 세트가 없습니다.</p>
       `}
     </div>
   `;
@@ -1705,7 +2175,7 @@ function renderLiftProgress(today: string): string {
     <section class="content-section" aria-labelledby="lift-heading">
       <div class="section-heading">
         <div>
-          <span class="section-kicker">최근 4주 수행 종목</span>
+          <span class="section-kicker plain">최근 4주 수행 종목</span>
           <h2 id="lift-heading">종목별 진행</h2>
         </div>
       </div>
@@ -1935,7 +2405,7 @@ function renderSettings() {
                 ${equipmentStatusOptions(item.status)}
               </select>
               <button class="icon-button subtle" type="button" data-action="remove-equipment"
-                data-id="${item.id}" aria-label="${item.name} 삭제" title="삭제">−</button>
+                data-id="${item.id}" aria-label="${escapeHtml(item.name)} 삭제" title="삭제">${icon("minus", 18)}</button>
             </div>
           `).join("")}
         </div>
@@ -1950,19 +2420,21 @@ function renderSettings() {
       <div class="settings-heading">
         <div><span class="section-kicker">Data</span><h2>데이터</h2></div>
       </div>
-      <div class="settings-actions">
-        <label class="secondary-button file-button">
-          InBody CSV 추가
-          <input class="sr-only" type="file" accept=".csv,text/csv" data-action="inbody-file" />
-        </label>
-        <button class="secondary-button" data-action="export">JSON 내보내기</button>
-        <button class="secondary-button" data-action="refresh">프로그램 새로고침</button>
-      </div>
-      <div class="sync-detail">
-        <span class="sync-dot" data-status="${state.sync.status}"></span>
-        <div>
-          <strong>${syncLabel()}</strong>
-          <span>${state.sync.serverAvailable ? "workout 디렉토리와 동기화 중" : "서버 연결 시 파일로 동기화"}</span>
+      <div class="settings-body">
+        <div class="settings-actions">
+          <label class="secondary-button file-button">
+            InBody CSV 추가
+            <input class="sr-only" type="file" accept=".csv,text/csv" data-action="inbody-file" />
+          </label>
+          <button class="secondary-button" data-action="export">JSON 내보내기</button>
+          <button class="secondary-button" data-action="refresh">프로그램 새로고침</button>
+        </div>
+        <div class="sync-detail">
+          <span class="sync-dot" data-status="${state.sync.status}"></span>
+          <div>
+            <strong>${syncLabel()}</strong>
+            <span>${state.sync.serverAvailable ? "workout 디렉토리와 동기화 중" : "서버 연결 시 파일로 동기화"}</span>
+          </div>
         </div>
       </div>
     </section>
@@ -1972,38 +2444,159 @@ function renderSettings() {
 function renderFinishSheet() {
   if (!state.finishSheetOpen) return "";
   const session = activeSession();
+  const selected = numberOrNull(session?.sessionRpe) ?? 8;
   return `
     <div class="sheet-backdrop" data-action="cancel-finish">
       <section class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="finish-title">
-        <div class="sheet-handle" aria-hidden="true"></div>
         <h2 id="finish-title">운동 완료</h2>
         <p>오늘 세션 전체의 체감 난이도를 남깁니다.</p>
-        <label class="form-row">
-          <span>세션 RPE</span>
-          <input id="session-rpe" type="number" inputmode="decimal" min="1" max="10" step="0.5"
-            value="${session?.sessionRpe || 8}" />
-        </label>
+        <div class="rpe-block">
+          <div class="stepper-head"><span>세션 RPE</span></div>
+          <div class="rpe-scale" role="group" aria-label="세션 RPE">
+            ${RPE_OPTIONS.map((value) => `
+              <button type="button" class="${value === selected ? "selected" : ""}" data-action="session-rpe"
+                data-value="${value}" aria-pressed="${value === selected}">${value}</button>
+            `).join("")}
+          </div>
+          <input type="hidden" id="session-rpe" value="${selected}" />
+        </div>
         <label class="form-stack">
           <span>메모</span>
           <textarea id="session-notes" rows="3" placeholder="통증, 머신 상태, 다음에 바꿀 점">${escapeHtml(session?.notes)}</textarea>
         </label>
         <div class="sheet-actions">
           <button class="secondary-button" data-action="cancel-finish">취소</button>
-          <button class="primary-button" data-action="confirm-finish">완료 저장</button>
+          <button class="primary-button" data-action="confirm-finish">
+            <span class="primary-label">${icon("check", 20)}완료 저장</span>
+          </button>
         </div>
       </section>
     </div>
   `;
 }
 
-function tabButton(id: TabId, label: string, symbol: string): string {
+function tabButton(id: TabId, label: string, iconName: IconName): string {
   return `
     <button class="tab-button ${state.activeTab === id ? "active" : ""}" data-tab="${id}"
       aria-current="${state.activeTab === id ? "page" : "false"}">
-      <span aria-hidden="true">${symbol}</span>
+      ${icon(iconName, 22)}
       <strong>${label}</strong>
     </button>
   `;
+}
+
+/** Top bar: wordmark and sync by default, elapsed time and finish while training. */
+function renderAppBar(): string {
+  const session = state.activeTab === "today" && state.plan?.status !== "recovery"
+    ? activeSession()
+    : null;
+  const sync = `
+    <button id="sync-status" class="sync-badge ${session ? "compact" : ""}" data-status="${state.sync.status}"
+      data-action="refresh" title="데이터 새로고침">
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span class="${session ? "sr-only" : ""}">${syncLabel()}</span>
+    </button>
+  `;
+
+  if (session) {
+    return `
+      <div class="app-bar-title">
+        <strong id="elapsed" class="num">${formatElapsed(session.startedAt)}</strong>
+        <span>운동 중</span>
+      </div>
+      <div class="app-bar-actions">
+        ${sync}
+        <button class="outline-button" data-action="open-finish"><span>운동 완료</span></button>
+      </div>
+    `;
+  }
+
+  return `
+    <button class="brand-button" data-tab="today" aria-label="오늘 운동으로 이동">
+      <span class="brand num">WORKOUT</span>
+      <span class="brand-date num">${todayLabel()}</span>
+    </button>
+    ${sync}
+  `;
+}
+
+/**
+ * The dock's primary action. It stays in one place and follows the state of
+ * the day: start, complete the selected set, continue, or finish.
+ */
+function renderPrimaryAction(): string {
+  const plan = state.plan;
+  if (state.activeTab !== "today" || !plan || plan.status === "recovery") return "";
+  const session = activeSession();
+
+  const button = (attributes: string, label: string, meta = "", withCheck = false) => `
+    <div class="primary-action">
+      <button class="primary-button" ${attributes}>
+        <span class="primary-label">${withCheck ? icon("check", 22) : ""}${label}</span>
+        <span class="primary-meta">${meta ? `<span>${meta}</span>` : ""}${withCheck ? "" : icon("arrow", 20)}</span>
+      </button>
+    </div>
+  `;
+
+  if (!session) {
+    if (latestTodaySession()?.finishedAt) return "";
+    const cardioMinutes = planCardioMinutes(plan);
+    return button(
+      `data-action="start-workout"`,
+      "운동 시작",
+      `${planSetCount(plan)}세트${cardioMinutes ? ` · 유산소 ${cardioMinutes}분` : ""}`
+    );
+  }
+
+  const focus = resolveFocus(session);
+  const open = sessionHasOpenItems(session);
+  const selectedDone = focus?.kind === "exercise"
+    ? Boolean(focus.set?.completed) || !focus.set
+    : focus?.kind === "cardio" ? focus.cardio.completed : true;
+
+  if (focus && !selectedDone) {
+    if (focus.kind === "cardio") {
+      return button(
+        `data-action="toggle-cardio" data-cardio="${escapeHtml(focus.cardio.id)}"`,
+        "유산소 완료",
+        "",
+        true
+      );
+    }
+    const set = focus.set!;
+    return button(
+      `data-action="toggle-set" data-exercise="${escapeHtml(focus.exercise.id)}" data-set="${escapeHtml(set.id)}"`,
+      `${setNumberOf(focus.exercise, set)}세트 완료`,
+      `휴식 ${formatRest(focus.exercise.restSeconds)} 시작`,
+      true
+    );
+  }
+
+  // The open item is already complete: move on, or finish when nothing is left.
+  if (open) return button(`data-action="focus-next"`, "이어서 하기", "남은 종목으로");
+  return button(`data-action="open-finish"`, "운동 완료", "기록 저장");
+}
+
+function syncDockHeight(): void {
+  const dock = document.querySelector<HTMLElement>("#dock");
+  if (!dock) return;
+  document.documentElement.style.setProperty("--dock-height", `${dock.offsetHeight}px`);
+}
+
+/** Hides the "더 보기" affordance on clamped text that already fits. */
+function measureClamps(): void {
+  document.querySelectorAll<HTMLElement>(".clamp").forEach((element) => {
+    const body = element.firstElementChild as HTMLElement | null;
+    if (!body) return;
+    const expanded = element.getAttribute("aria-expanded") === "true";
+    element.classList.toggle("fits", !expanded && body.scrollHeight <= body.clientHeight + 1);
+  });
+}
+
+function updateElapsed(): void {
+  const element = document.querySelector<HTMLElement>("#elapsed");
+  const session = element ? activeSession() : null;
+  if (element && session) element.textContent = formatElapsed(session.startedAt);
 }
 
 function render() {
@@ -2018,22 +2611,18 @@ function render() {
 
   app.innerHTML = `
     <main class="app-shell">
-      <header class="app-bar">
-        <button class="brand-button" data-tab="today" aria-label="오늘 운동으로 이동">Workout</button>
-        <button id="sync-status" class="sync-badge" data-status="${state.sync.status}"
-          data-action="refresh" title="데이터 새로고침">
-          <span class="sync-dot" aria-hidden="true"></span>
-          <span>${syncLabel()}</span>
-        </button>
-      </header>
+      <header class="app-bar">${renderAppBar()}</header>
       <div class="app-content">${view()}</div>
-      <div id="rest-timer" class="rest-timer" hidden></div>
-      <nav class="tab-bar" aria-label="주요 화면">
-        ${tabButton("today", "오늘", "●")}
-        ${tabButton("history", "기록", "≡")}
-        ${tabButton("progress", "변화", "↗")}
-        ${tabButton("settings", "설정", "···")}
-      </nav>
+      <div class="dock" id="dock">
+        <div id="rest-timer" class="rest-timer" role="timer" hidden></div>
+        ${renderPrimaryAction()}
+        <nav class="tab-bar" aria-label="주요 화면">
+          ${tabButton("today", "오늘", "today")}
+          ${tabButton("history", "기록", "history")}
+          ${tabButton("progress", "변화", "progress")}
+          ${tabButton("settings", "설정", "settings")}
+        </nav>
+      </div>
       <div id="toast" class="toast" role="status" aria-live="polite">${escapeHtml(state.toast)}</div>
       ${renderFinishSheet()}
     </main>
@@ -2041,6 +2630,16 @@ function render() {
 
   bindEvents();
   renderTimerBar();
+  measureClamps();
+  syncDockHeight();
+}
+
+/** Back to the next incomplete set of the open exercise, else the next open item. */
+function focusNext(): void {
+  const session = activeSession();
+  const focus = session ? resolveFocus(session) : null;
+  const stay = focus?.kind === "exercise" && !exerciseComplete(focus.exercise);
+  focusItem(stay ? focus.exercise.id : null);
 }
 
 function bindEvents() {
@@ -2064,6 +2663,89 @@ function bindEvents() {
 
   document.querySelector<HTMLInputElement>("[data-action='start-workout']")?.addEventListener("click", startWorkout);
 
+  document.querySelectorAll<HTMLElement>("[data-action='toggle-clamp']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const key = button.dataset.key;
+      if (!key || button.classList.contains("fits")) return;
+      const open = !expandedNotes.has(key);
+      if (open) expandedNotes.add(key);
+      else expandedNotes.delete(key);
+      button.setAttribute("aria-expanded", String(open));
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='toggle-panel']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const key = button.dataset.key;
+      if (!key) return;
+      const open = !expandedNotes.has(key);
+      if (open) expandedNotes.add(key);
+      else expandedNotes.delete(key);
+      button.setAttribute("aria-expanded", String(open));
+      document.querySelectorAll<HTMLElement>("[data-panel]").forEach((panel) => {
+        if (panel.dataset.panel === key) panel.hidden = !open;
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='focus-item']").forEach((button) => {
+    button.addEventListener("click", () => {
+      focusItem(button.dataset.item || null);
+      window.scrollTo({ top: 0 });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='focus-set']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { exercise, set } = button.dataset;
+      if (exercise && set) focusItem(exercise, set);
+    });
+  });
+
+  document.querySelector<HTMLElement>("[data-action='focus-next']")?.addEventListener("click", () => {
+    focusNext();
+    window.scrollTo({ top: 0 });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='step']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { exercise, set, step, delta } = button.dataset;
+      if (exercise && set && step) stepSet(exercise, set, step as StepField, Number(delta) || 1);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='set-rpe']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { exercise, set, value } = button.dataset;
+      if (exercise && set && value) setRpe(exercise, set, value);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='step-cardio']").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (button.dataset.cardio) stepCardio(button.dataset.cardio, Number(button.dataset.delta) || 1);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='set-cardio-rpe']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { cardio, value } = button.dataset;
+      if (cardio && value) setCardioRpe(cardio, value);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-action='session-rpe']").forEach((button) => {
+    button.addEventListener("click", () => {
+      const input = document.querySelector<HTMLInputElement>("#session-rpe");
+      if (input && button.dataset.value) input.value = button.dataset.value;
+      document.querySelectorAll<HTMLElement>("[data-action='session-rpe']").forEach((option) => {
+        const selected = option === button;
+        option.classList.toggle("selected", selected);
+        option.setAttribute("aria-pressed", String(selected));
+      });
+    });
+  });
+
   document.querySelectorAll<HTMLInputElement>("[data-readiness]").forEach((button) => {
     button.addEventListener("click", () => {
       const readiness = button.dataset.readiness as Readiness | undefined;
@@ -2074,7 +2756,15 @@ function bindEvents() {
   document.querySelectorAll<HTMLInputElement>("[data-field]").forEach((input) => {
     input.addEventListener("input", () => {
       const { exercise, set, field } = input.dataset;
-      if (exercise && set && field) updateSet(exercise, set, field as SetField, input.value);
+      if (!exercise || !set || !field) return;
+      updateSet(exercise, set, field as SetField, input.value);
+      // Typing does not re-render (it would drop the keyboard); keep the
+      // set cell in step with the field instead.
+      const found = findSet(exercise, set);
+      const cell = [...document.querySelectorAll<HTMLElement>("[data-set-cell]")]
+        .find((element) => element.dataset.setCell === set)
+        ?.querySelector<HTMLElement>(".set-cell-value");
+      if (found && cell) cell.textContent = setCellText(found.set);
     });
   });
 
@@ -2104,7 +2794,9 @@ function bindEvents() {
     });
   });
 
-  document.querySelector<HTMLInputElement>("[data-action='open-finish']")?.addEventListener("click", openFinishSheet);
+  document.querySelectorAll<HTMLElement>("[data-action='open-finish']").forEach((button) => {
+    button.addEventListener("click", openFinishSheet);
+  });
   document.querySelector<HTMLInputElement>("[data-action='confirm-finish']")?.addEventListener("click", finishWorkout);
   document.querySelectorAll<HTMLInputElement>("[data-action='cancel-finish']").forEach((element) => {
     element.addEventListener("click", (event) => {
@@ -2151,6 +2843,7 @@ function bindTimerEvents() {
   document.querySelector<HTMLInputElement>("[data-action='timer-pause']")?.addEventListener("click", pauseTimer);
   document.querySelector<HTMLInputElement>("[data-action='timer-resume']")?.addEventListener("click", resumeTimer);
   document.querySelector<HTMLInputElement>("[data-action='timer-dismiss']")?.addEventListener("click", dismissTimer);
+  document.querySelector<HTMLInputElement>("[data-action='timer-extend']")?.addEventListener("click", () => extendTimer(30));
 }
 
 async function saveProfile(event: SubmitEvent): Promise<void> {
@@ -2347,12 +3040,17 @@ function escapeHtml(value: unknown): string {
 }
 
 window.addEventListener("online", syncAllSessions);
+window.addEventListener("resize", () => {
+  measureClamps();
+  syncDockHeight();
+});
 
 loadLocalState();
 await loadBootstrap();
 if (state.sync.serverAvailable) await syncAllSessions();
 render();
 startTimerInterval();
+setInterval(updateElapsed, 1000);
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});

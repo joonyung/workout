@@ -1,4 +1,4 @@
-const CACHE_NAME = "workout-os-v4";
+const CACHE_NAME = "workout-os-v5";
 const APP_SHELL = [
   "/",
   "/index.html",
