@@ -144,6 +144,10 @@ let state: AppState = {
   toast: ""
 };
 
+/** Sessions not yet confirmed on the server; retried while the app is visible. */
+const unsavedSessionIds = new Set<string>();
+const SYNC_RETRY_MS = 30_000;
+
 let syncTimeout: ReturnType<typeof setTimeout> | null = null;
 let timerInterval: ReturnType<typeof setInterval> | null = null;
 let toastTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -320,9 +324,13 @@ async function syncSession(session: WorkoutSession | null): Promise<void> {
     return;
   }
   setSyncStatus("syncing");
+  const sentUpdatedAt = session.updatedAt;
 
   try {
     await postJson("/api/workouts", "POST", session);
+    const current = state.sessions.find((item) => item.id === session.id);
+    // An edit made while this request was in flight still needs its own save.
+    if (!current || current.updatedAt === sentUpdatedAt) unsavedSessionIds.delete(session.id);
     state.sync.serverAvailable = true;
     state.sync.lastSavedAt = new Date().toISOString();
     setSyncStatus("synced");
@@ -332,7 +340,17 @@ async function syncSession(session: WorkoutSession | null): Promise<void> {
   }
 }
 
+async function retryUnsavedSessions(): Promise<void> {
+  if (document.visibilityState !== "visible") return;
+  const unsaved = state.sessions.filter((session) => unsavedSessionIds.has(session.id));
+  for (const session of unsaved) {
+    await syncSession(session);
+    if (!state.sync.serverAvailable) return;
+  }
+}
+
 function scheduleSessionSync(session: WorkoutSession): void {
+  unsavedSessionIds.add(session.id);
   if (syncTimeout) clearTimeout(syncTimeout);
   setSyncStatus("syncing");
   syncTimeout = setTimeout(() => syncSession(session), 350);
@@ -3040,6 +3058,7 @@ function escapeHtml(value: unknown): string {
 }
 
 window.addEventListener("online", syncAllSessions);
+document.addEventListener("visibilitychange", retryUnsavedSessions);
 window.addEventListener("resize", () => {
   measureClamps();
   syncDockHeight();
@@ -3048,9 +3067,11 @@ window.addEventListener("resize", () => {
 loadLocalState();
 await loadBootstrap();
 if (state.sync.serverAvailable) await syncAllSessions();
+else state.sessions.forEach((session) => unsavedSessionIds.add(session.id));
 render();
 startTimerInterval();
 setInterval(updateElapsed, 1000);
+setInterval(retryUnsavedSessions, SYNC_RETRY_MS);
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
