@@ -58,7 +58,10 @@ const staticFiles = new Map([
   ["/assets/app.js", "assets/app.js"],
   ["/assets/app.js.map", "assets/app.js.map"],
   ["/assets/styles.css", "assets/styles.css"],
-  ["/assets/icon.svg", "assets/icon.svg"]
+  ["/assets/icon.svg", "assets/icon.svg"],
+  ["/assets/apple-touch-icon.png", "assets/apple-touch-icon.png"],
+  ["/assets/icon-192.png", "assets/icon-192.png"],
+  ["/assets/icon-512.png", "assets/icon-512.png"]
 ]);
 
 const contentTypes: Record<string, string> = {

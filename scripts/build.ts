@@ -13,7 +13,10 @@ const required = [
   "src/core.ts",
   "src/types.ts",
   "src/styles.css",
-  "src/icon.svg"
+  "src/icon.svg",
+  "src/icons/apple-touch-icon.png",
+  "src/icons/icon-192.png",
+  "src/icons/icon-512.png"
 ];
 
 const missing = required.filter((file) => !existsSync(resolve(root, file)));
@@ -32,7 +35,10 @@ await Promise.all([
   cp(resolve(root, "manifest.webmanifest"), resolve(dist, "manifest.webmanifest")),
   cp(resolve(root, "sw.js"), resolve(dist, "sw.js")),
   cp(resolve(root, "src/styles.css"), resolve(dist, "assets/styles.css")),
-  cp(resolve(root, "src/icon.svg"), resolve(dist, "assets/icon.svg"))
+  cp(resolve(root, "src/icon.svg"), resolve(dist, "assets/icon.svg")),
+  cp(resolve(root, "src/icons/apple-touch-icon.png"), resolve(dist, "assets/apple-touch-icon.png")),
+  cp(resolve(root, "src/icons/icon-192.png"), resolve(dist, "assets/icon-192.png")),
+  cp(resolve(root, "src/icons/icon-512.png"), resolve(dist, "assets/icon-512.png"))
 ]);
 
 const indexHtml = await readFile(resolve(root, "index.html"), "utf8");

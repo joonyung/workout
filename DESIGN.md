@@ -92,6 +92,16 @@ width.
 - Status markers (sync, legend, chart points) are squares.
 - Icons are 24px-grid line icons with square caps and miter joins.
 
+## App Icon
+
+- `src/icon.svg` is the source: a barbell on the dark background, with a
+  primary-text bar and signal-colored plates. Keep it square; iOS applies its
+  own corner mask.
+- iOS ignores SVG for the home screen, so `src/icons/` holds PNG renders:
+  `apple-touch-icon.png` (180px) and `icon-192.png` / `icon-512.png` for the
+  manifest. Re-render all three whenever the SVG changes, for example with
+  `qlmanage -t -s <size> -o <dir> src/icon.svg`.
+
 ## Core Components
 
 ### Top Bar
