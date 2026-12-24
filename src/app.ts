@@ -987,7 +987,6 @@ function renderPlanHeader(): string {
     <header class="plan-header">
       <div class="kicker-row">
         <span class="kicker ${/[\u3131-\uD79D]/.test(plan?.phase || "오늘") ? "plain" : ""}">${escapeHtml(plan?.phase || "오늘의 프로그램")}</span>
-        ${plan ? `<span class="tag">Codex</span>` : ""}
       </div>
       <h1>${escapeHtml(plan?.title || "오늘 프로그램 대기")}</h1>
       <p class="plan-focus">${escapeHtml(plan?.focus || "Codex가 생성한 프로그램이 여기에 표시됩니다.")}</p>
