@@ -989,7 +989,7 @@ function renderPlanHeader(): string {
         <span class="kicker ${/[\u3131-\uD79D]/.test(plan?.phase || "오늘") ? "plain" : ""}">${escapeHtml(plan?.phase || "오늘의 프로그램")}</span>
       </div>
       <h1>${escapeHtml(plan?.title || "오늘 프로그램 대기")}</h1>
-      <p class="plan-focus">${escapeHtml(plan?.focus || "Codex가 생성한 프로그램이 여기에 표시됩니다.")}</p>
+      <p class="plan-focus">${escapeHtml(plan?.focus || "운동 계획이 만들어지면 여기에 표시됩니다.")}</p>
       ${stale ? `
         <p class="caution" role="status">
           ${icon("alert", 16)}
@@ -2360,7 +2360,7 @@ function renderSettings() {
     <header class="page-header">
       <span class="date-line">Configuration</span>
       <h1>설정</h1>
-      <p>Codex가 프로그램을 만들 때 읽는 조건입니다.</p>
+      <p>운동 계획을 만들 때 반영하는 조건입니다.</p>
     </header>
     <section class="settings-group">
       <div class="settings-heading">

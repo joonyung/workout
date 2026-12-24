@@ -1,7 +1,7 @@
 {
   "name": "Workout OS · Personal Training Log",
   "short_name": "Workout",
-  "description": "Codex가 계획하고 내가 기록하는 개인 운동 로그",
+  "description": "계획을 보고 바로 기록하는 개인 운동 로그",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
